@@ -1,5 +1,6 @@
 """Real Ruff policy checks plus bounded, advisory source-shape diagnostics."""
 
+import ast
 import io
 import subprocess
 from pathlib import Path
@@ -258,3 +259,160 @@ def test_invalid_limits_fail_before_any_read(field, value, monkeypatch):
         CheckConfig(**{field: value})
     with pytest.raises(ValueError, match=field):
         CheckConfig.from_dict({field: value})
+
+
+@pytest.mark.parametrize("content_mode", [False, True])
+def test_missing_ruff_falls_back_in_one_bounded_pass(tmp_path, monkeypatch, content_mode):
+    path = tmp_path / "complex.py"
+    source = branches()
+    path.write_text(source)
+    monkeypatch.setattr("amplifier_bundle_python_dev.checker.shutil.which", lambda _: None)
+    monkeypatch.setattr(
+        "amplifier_bundle_python_dev.checker.subprocess.run",
+        lambda *_args, **_kwargs: pytest.fail("missing Ruff must not spawn a process"),
+    )
+    settings = config(enable_complexity_check=True, max_file_lines=10, max_function_lines=10)
+    result = check_content(source, str(path), settings) if content_mode else check_files([path], settings)
+    assert set(codes(result)) == {"TOOL-NOT-FOUND", "FILE-LENGTH", "FUNCTION-LENGTH", "C901"}
+    issue = next(issue for issue in result.issues if issue.code == "C901")
+    assert issue.source == "structure" and issue.severity == Severity.WARNING
+    assert "(13 > 10)" in issue.message
+    assert issue.file == str(path)
+
+
+@pytest.mark.parametrize("content_mode", [False, True])
+def test_ast_complexity_uses_native_threshold_and_explicit_override(tmp_path, monkeypatch, content_mode):
+    path = tmp_path / "complex.py"
+    path.write_text(branches(3))
+    project = tmp_path / "pyproject.toml"
+    project.write_text("[tool.ruff.lint.mccabe]\nmax-complexity = 2\n")
+    monkeypatch.setattr("amplifier_bundle_python_dev.checker.shutil.which", lambda _: None)
+
+    def check(settings):
+        if content_mode:
+            return check_content(branches(3), str(path), settings)
+        return check_files([path], settings)
+
+    settings = config(enable_complexity_check=True, enable_structure_check=False)
+    assert "C901" in codes(check(settings))
+    assert "C901" not in codes(check(config(enable_complexity_check=True, max_complexity=4)))
+    # Native thresholds must not be promoted to CLI overrides: Ruff owns its
+    # own precedence (e.g. ruff.toml, nested configs) when it is available.
+    assert load_config(project).max_complexity is None
+    assert load_config(project, {"max_complexity": 9}).max_complexity == 9
+
+
+def test_native_ruff_single_process_never_runs_ast_complexity(tmp_path, monkeypatch):
+    path = tmp_path / "complex.py"
+    path.write_text(branches())
+    monkeypatch.setattr(
+        "amplifier_bundle_python_dev.structure._complexity",
+        lambda *_: pytest.fail("Ruff path must not compute complexity again"),
+    )
+    result = check_files([path], config(enable_ruff_lint=True, enable_complexity_check=True, max_complexity=2))
+    assert [issue.source for issue in result.issues if issue.code == "C901"] == ["ruff-lint"]
+    assert "(13 > 2)" in next(issue.message for issue in result.issues if issue.code == "C901")
+
+
+def test_loading_hook_config_does_not_override_native_ruff_precedence(tmp_path):
+    path = tmp_path / "complex.py"
+    path.write_text(branches())
+    project = tmp_path / "pyproject.toml"
+    project.write_text("[tool.ruff.lint.mccabe]\nmax-complexity = 2\n")
+    (tmp_path / "ruff.toml").write_text("[lint.mccabe]\nmax-complexity = 20\n")
+    settings = load_config(
+        project,
+        {"enable_ruff_format": False, "enable_pyright": False, "enable_stub_check": False},
+    )
+    assert check_files([path], settings).clean
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        branches(3),
+        "def f(x):\n    if x: pass\n    elif x == 2: pass\n    else: pass\n",
+        "async def f(xs):\n    async for x in xs:\n        if x: pass\n    else: pass\n",
+        "def f(x):\n    while x:\n        x -= 1\n    else: pass\n",
+        "def f(x):\n    try: pass\n    except ValueError: pass\n    except TypeError: pass\n    else: pass\n    finally:\n        if x: pass\n",
+        "def f(x):\n    try: pass\n    except* ValueError:\n        if x: pass\n",
+        "def f(x):\n    match x:\n        case 1: pass\n        case _: pass\n",
+        "def f(x):\n    match x:\n        case 1: pass\n        case 2 | _ as rest: pass\n",
+        "def f(x):\n    match x:\n        case 1: pass\n        case _ if x: pass\n",
+        "def f(x):\n    def inner(y):\n        if y: pass\n    class C:\n        async def method(self):\n            if x: pass\n",
+        "async def f(x):\n    async with x:\n        if x: pass\n",
+        "def f(x):\n    return [n for n in x if n and n > 1] if x else []\n",
+    ],
+)
+def test_ast_metric_matches_real_ruff_statement_decisions(tmp_path, monkeypatch, source):
+    path = tmp_path / "example.py"
+    path.write_text(source)
+    settings = config(enable_complexity_check=True, enable_structure_check=False, max_complexity=0)
+    native = check_files([path], settings)
+    assert "TOOL-NOT-FOUND" not in codes(native), "this parity test requires Ruff"
+    monkeypatch.setattr("amplifier_bundle_python_dev.checker.shutil.which", lambda _: None)
+    fallback = check_files([path], settings)
+    native_scores = sorted(issue.message.split("(")[-1] for issue in native.issues if issue.code == "C901")
+    fallback_scores = sorted(issue.message.split("(")[-1] for issue in fallback.issues if issue.code == "C901")
+    assert fallback_scores == native_scores
+
+
+@pytest.mark.parametrize("value", [-1, True, "10"])
+def test_invalid_complexity_limit(value):
+    with pytest.raises(ValueError, match="max_complexity"):
+        CheckConfig(max_complexity=value)
+
+
+@pytest.mark.parametrize("kind", ["excluded", "generated", "oversized", "syntax"])
+def test_ast_fallback_observes_read_parse_and_exclusion_guards(tmp_path, monkeypatch, kind):
+    path = tmp_path / ("model_pb2.py" if kind == "excluded" else "source.py")
+    source = branches()
+    if kind == "generated":
+        source = "# Generated by schema-tool\n" + source
+    elif kind == "syntax":
+        source = "def broken(:\n"
+    path.write_text(source)
+    monkeypatch.setattr("amplifier_bundle_python_dev.checker.shutil.which", lambda _: None)
+    result = check_files(
+        [path],
+        config(enable_structure_check=False, enable_complexity_check=True, structure_max_bytes=32 if kind == "oversized" else 10000),
+    )
+    assert "C901" not in codes(result)
+    assert set(codes(result)) == {
+        "TOOL-NOT-FOUND",
+        "STRUCTURE-EXCLUDED" if kind in {"excluded", "generated"} else "STRUCTURE-SKIPPED",
+    }
+
+
+def test_fallback_combines_size_and_complexity_in_one_read_and_parse(tmp_path, monkeypatch):
+    path = tmp_path / "source.py"
+    path.write_text(branches())
+    reads = []
+    parses = []
+    open_file = Path.open
+    parse = ast.parse
+
+    def observed_open(self, *args, **kwargs):
+        if self == path:
+            reads.append((args, kwargs))
+        return open_file(self, *args, **kwargs)
+
+    def observed_parse(*args, **kwargs):
+        parses.append(None)
+        return parse(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observed_open)
+    monkeypatch.setattr(ast, "parse", observed_parse)
+    monkeypatch.setattr("amplifier_bundle_python_dev.checker.shutil.which", lambda _: None)
+    result = check_files([path], config(enable_complexity_check=True))
+    assert "C901" in codes(result)
+    assert len(reads) == len(parses) == 1
+
+
+def test_fallback_handles_long_elif_chains_without_python_recursion(tmp_path, monkeypatch):
+    source = "def f(x):\n    if x == 0: return 0\n" + "".join(
+        f"    elif x == {n}: return {n}\n" for n in range(1, 1100)
+    )
+    monkeypatch.setattr("amplifier_bundle_python_dev.checker.shutil.which", lambda _: None)
+    result = check_content(source, str(tmp_path / "chain.py"), config(enable_complexity_check=True))
+    assert "(1101 > 10)" in next(issue.message for issue in result.issues if issue.code == "C901")

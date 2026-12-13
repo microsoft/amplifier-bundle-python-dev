@@ -192,3 +192,59 @@ def test_patch_feedback_uses_only_live_call_writes(checked):
     assert ref() is None and not hook.patch_writes
     finish("cancelled")
     assert checker.call_count == 2
+
+
+@pytest.mark.parametrize("tool", ["write_file", "apply_patch"])
+@pytest.mark.parametrize("ruff_available", [False, True])
+def test_default_feedback_is_quiet_when_clean_and_warns_when_complex(
+    hook_module, tmp_path, monkeypatch, tool, ruff_available
+):
+    import yaml
+
+    behavior = Path(__file__).parents[1] / "behaviors/python-edit-feedback.yaml"
+    options = yaml.safe_load(behavior.read_text())["hooks"][0]["config"]
+    hook = hook_module.PythonCheckHooks(
+        {**options, "check_options": {"max_file_lines": 10, "max_function_lines": 10}},
+        working_dir=tmp_path,
+    )
+    if not ruff_available:
+        monkeypatch.setattr("amplifier_bundle_python_dev.checker.shutil.which", lambda _: None)
+        monkeypatch.setattr(
+            "amplifier_bundle_python_dev.checker.subprocess.run",
+            lambda *_args, **_kwargs: pytest.fail("missing Ruff must not spawn"),
+        )
+    else:
+        import shutil
+
+        assert shutil.which("ruff"), "real Ruff test requires Ruff on PATH"
+
+    class Identity:
+        pass
+
+    call = SimpleNamespace(name="apply_patch", call_id="fixture", identity=Identity())
+    dispatch = SimpleNamespace(current_call=lambda _: call)
+    hook.coordinator = SimpleNamespace(get_capability=lambda _: dispatch)
+    source = tmp_path / "sample.py"
+
+    def edit(content):
+        source.write_text(content)
+        if tool == "apply_patch":
+            asyncio.run(hook.observe_patch("apply-patch:applied", {"written_path": str(source)}))
+            return invoke(hook, {"tool_name": tool, "tool_call_id": call.call_id, "result": {"success": True}})
+        return invoke(
+            hook,
+            {"tool_name": tool, "result": {"success": True, "output": {"file_path": str(source)}}},
+        )
+
+    clean = edit("value = 1\n")
+    assert clean.action == "continue" and getattr(clean, "user_message", None) is None
+    assert getattr(clean, "context_injection", None) is None
+    dirty = edit("def choose(value):\n" + "".join(f"    if value == {n}:\n        return {n}\n" for n in range(12)))
+    assert dirty.action == "inject_context" and dirty.user_message_level == "warning"
+    assert all(code in dirty.context_injection for code in ("C901", "FILE-LENGTH", "FUNCTION-LENGTH"))
+    assert "TOOL-NOT-FOUND" not in dirty.context_injection
+    assert "review prompts" in dirty.context_injection
+    repeated = edit(source.read_text())
+    assert repeated.action == "continue" and getattr(repeated, "context_injection", None) is None
+    resolved = edit("value = 1\n")
+    assert resolved.action == "continue" and getattr(resolved, "user_message", None) is None

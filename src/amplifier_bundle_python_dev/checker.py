@@ -8,6 +8,7 @@ This module contains all the checking logic, shared by:
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -93,9 +94,13 @@ class PythonChecker:
             format_result = self._run_ruff_format(path_strs, fix=fix)
             results = results.merge(format_result)
 
+        fallback_complexity = False
         if self.config.enable_ruff_lint or self.config.enable_complexity_check:
             lint_result = self._run_ruff_lint(path_strs, fix=fix)
             results = results.merge(lint_result)
+            fallback_complexity = bool(self.config.enable_complexity_check) and any(
+                issue.code == "TOOL-NOT-FOUND" for issue in lint_result.issues
+            )
 
         if self.config.enable_pyright:
             type_result = self._run_pyright(path_strs)
@@ -105,8 +110,8 @@ class PythonChecker:
             stub_result = self._run_stub_check(path_strs)
             results = results.merge(stub_result)
 
-        if self.config.enable_structure_check:
-            results = results.merge(structure.check_paths(path_strs, self.config))
+        if self.config.enable_structure_check or fallback_complexity:
+            results = results.merge(structure.check_paths(path_strs, self.config, complexity=fallback_complexity))
 
         return results
 
@@ -143,14 +148,21 @@ class PythonChecker:
                     enable_complexity_check=False,
                 )
             ).check_files([temp_path])
+            fallback_complexity = False
             if self.config.enable_ruff_lint or self.config.enable_complexity_check:
-                result = result.merge(self._run_ruff_lint([], content=content, filename=filename))
+                lint_result = self._run_ruff_lint([], content=content, filename=filename)
+                result = result.merge(lint_result)
+                fallback_complexity = bool(self.config.enable_complexity_check) and any(
+                    issue.code == "TOOL-NOT-FOUND" for issue in lint_result.issues
+                )
             # Rewrite paths to use the original filename
             for issue in result.issues:
                 if issue.file in {temp_path, str(Path(filename).resolve())}:
                     issue.file = filename
-            if self.config.enable_structure_check:
-                result = result.merge(structure.check_source(content, filename, self.config))
+            if self.config.enable_structure_check or fallback_complexity:
+                result = result.merge(
+                    structure.check_source(content, filename, self.config, complexity=fallback_complexity)
+                )
             return result
         finally:
             Path(temp_path).unlink(missing_ok=True)
@@ -185,7 +197,10 @@ class PythonChecker:
 
     def _run_ruff_format(self, paths: list[str], fix: bool = False) -> CheckResult:
         """Run ruff format check."""
-        cmd = [sys.executable, "-m", "ruff", "format"]
+        ruff = shutil.which("ruff")
+        if not ruff:
+            return self._tool_not_found_result("ruff-format", "ruff")
+        cmd = [ruff, "format"]
         if not fix:
             cmd.append("--check")
             cmd.append("--diff")
@@ -235,10 +250,15 @@ class PythonChecker:
         filename: str = "stdin.py",
     ) -> CheckResult:
         """Run ruff lint check."""
-        cmd = [sys.executable, "-m", "ruff", "check", "--output-format=json"]
+        ruff = shutil.which("ruff")
+        if not ruff:
+            return self._tool_not_found_result("ruff-lint", "ruff")
+        cmd = [ruff, "check", "--output-format=json"]
         if self.config.enable_complexity_check:
             cmd.extend(["--extend-select" if self.config.enable_ruff_lint else "--select", "C901"])
             cmd.append("--force-exclude")
+            if self.config.max_complexity is not None:
+                cmd.extend(["--config", f"lint.mccabe.max-complexity={self.config.max_complexity}"])
             # A structure exclusion must not remove ordinary lint coverage.
             patterns = list(self.config.exclude_patterns)
             if not self.config.enable_ruff_lint:
@@ -460,11 +480,7 @@ class PythonChecker:
                     return True
 
         # Protocol definitions with pass or ... are legitimate
-        if line.strip() in ("pass", "..."):
-            if "Protocol" in "\n".join(lines[:50]):
-                return True
-
-        return False
+        return line.strip() in ("pass", "...") and "Protocol" in "\n".join(lines[:50])
 
 
 # Convenience functions for direct use

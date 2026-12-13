@@ -97,6 +97,23 @@ def load_config(
     return CheckConfig.from_dict(config_data)
 
 
+def complexity_limit(filename: str, config: CheckConfig) -> int:
+    """Use an explicit limit, otherwise the source project's Ruff policy/default."""
+    if config.max_complexity is not None:
+        return config.max_complexity
+    project = find_pyproject_toml(Path(filename).resolve().parent)
+    if project and tomllib:
+        try:
+            with project.open("rb") as source:
+                settings = tomllib.load(source)
+            limit = settings.get("tool", {}).get("ruff", {}).get("lint", {}).get("mccabe", {}).get("max-complexity")
+            if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 0:
+                return limit
+        except (OSError, ValueError, AttributeError):
+            pass  # Like load_config, malformed/unavailable project files use defaults.
+    return 10
+
+
 def get_ruff_config_args(config: CheckConfig) -> list[str]:
     """Get ruff CLI arguments based on config."""
     args = []

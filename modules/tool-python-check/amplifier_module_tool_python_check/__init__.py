@@ -130,6 +130,6 @@ async def mount(coordinator: Any, config: dict[str, Any] | None = None) -> dict[
 
     return {
         "name": "tool-python-check",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "provides": ["python_check"],
     }

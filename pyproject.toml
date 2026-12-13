@@ -1,6 +1,6 @@
 [project]
 name = "amplifier-bundle-python-dev"
-version = "0.3.1"
+version = "0.3.2"
 description = "Comprehensive Python development tools for Amplifier - code quality, LSP, and expert agent"
 readme = "README.md"
 license = { text = "MIT" }
@@ -29,15 +29,18 @@ classifiers = [
     "Topic :: Software Development :: Testing",
 ]
 
-dependencies = [
-    "ruff>=0.8.0",
-    "pyright>=1.1.390",
-]
+dependencies = []
 
 [project.optional-dependencies]
+lint = ["ruff>=0.8.0"]
+types = ["pyright>=1.1.390"]
+full = ["ruff>=0.8.0", "pyright>=1.1.390"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23.0",
+    "pyyaml>=6.0",
+    "ruff>=0.8.0",
+    "pyright>=1.1.390",
 ]
 
 # No CLI entry point - this is a library + bundle, not a standalone tool
