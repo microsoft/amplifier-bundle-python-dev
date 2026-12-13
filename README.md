@@ -19,22 +19,23 @@ Comprehensive Python development tools for [Amplifier](https://github.com/micros
 ```yaml
 # In your bundle.yaml
 includes:
-  - bundle: git+https://github.com/microsoft/amplifier-bundle-python-dev@v0.3.1
+  - bundle: git+https://github.com/microsoft/amplifier-bundle-python-dev@v0.3.2
 ```
 
-Use the matching shared checker library in the Python environment that runs
-Amplifier. For a uv-managed host project, install it with:
+The tool and hook declare the matching shared checker library as a dependency.
+Amplifier Core remains host-provided. The library has **no base dependencies**:
+installing it does not pull in Ruff, Pyright or Node. Optional extras are `lint`
+(Ruff), `types` (Pyright) and `full` (both). For a uv-managed host project that
+wants the full quality tools, install:
 
 ```bash
-uv add "amplifier-bundle-python-dev @ git+https://github.com/microsoft/amplifier-bundle-python-dev@v0.3.1"
+uv add "amplifier-bundle-python-dev[full] @ git+https://github.com/microsoft/amplifier-bundle-python-dev@v0.3.2"
 ```
 
-For another host, use its environment/package management mechanism to install
-that same library source. The tool and hook deliberately keep Amplifier Core and
-this shared library as host-provided peers: the bundle include alone does not
-install either peer. Restart the host session after updating its environment.
+Ruff is discovered on `PATH`, including installations outside the host's Python
+environment. Restart the host session after updating its environment.
 
-The bundle and its two module sources use `v0.3.1`. The external LSP bundle still
+The bundle and its two module sources use `v0.3.2`. The external LSP bundle still
 tracks its existing `main` source, so this is not a lock of all dependencies.
 
 This gives you:
@@ -45,11 +46,24 @@ This gives you:
 
 For feedback on edited Python files, select `behaviors/python-edit-feedback.yaml`.
 It runs lint, complexity and structure checks and stays quiet on clean edits.
+It skips missing optional tools and still reports bounded stdlib AST complexity
+and file/function size warnings without Ruff. It never runs Pyright or formatting.
+Include just this behavior (no LSP or agent setup needed):
+
+```yaml
+includes:
+  - bundle: git+https://github.com/microsoft/amplifier-bundle-python-dev@v0.3.2#subdirectory=behaviors/python-edit-feedback.yaml
+```
+
 With an orchestrator that exposes the current tool call and a patch tool that
 reports completed write destinations, an applied patch receives the same
 feedback. A later operation can fail after an earlier write succeeded.
 
 ### Stable releases
+
+`v0.3.2` makes the shared checker dependency-free, declares it in both modules,
+and adds quiet optional-tool handling plus a bounded AST complexity fallback
+for default-on edit feedback.
 
 `v0.3.1` checks the confirmed output path after successful edits, including
 resolved bundle mentions, while retaining support for legacy tool events.
@@ -72,7 +86,7 @@ GitHub release notes for the change summary and qualification limits.
 | **Lint** | ruff check | Bugs, imports, style, complexity |
 | **Types** | pyright | Type errors, missing annotations |
 | **Stubs** | custom | TODOs, placeholders, incomplete code |
-| **Complexity** | ruff C901 | Functions with too many independent paths |
+| **Complexity** | Ruff C901 / stdlib AST fallback | Functions with too many independent paths |
 | **Structure** | Python AST | Long authored files and functions |
 
 ## Configuration
@@ -143,9 +157,10 @@ Complexity and size findings are advisory warnings. They do not block edits or
 automatically split/refactor code. Treat a finding as a reason to inspect ownership,
 cohesion and tests; fewer lines or a lower score alone do not prove a better design.
 
-`complexity` adds C901 to the existing Ruff lint invocation, or runs only C901 when
-selected without lint. Ruff owns the metric, threshold (default 10) and per-file
-exceptions. Explicit rule selection follows Ruff's CLI precedence and overrides a
+`complexity` adds C901 to the existing single Ruff lint invocation, or runs only
+C901 when selected without lint. When Ruff is on `PATH`, it owns the metric and
+per-file exceptions; there is no additional AST complexity traversal. Explicit
+rule selection follows Ruff's CLI precedence and overrides a
 global `lint.ignore = ["C901"]`; omit `complexity` from the hook/tool checks to opt
 out (or set `enable_complexity_check = false` when no explicit selection is used).
 Configure the threshold in the project's native Ruff settings:
@@ -160,10 +175,22 @@ enable_structure_check = true
 max_file_lines = 500
 max_function_lines = 100
 structure_max_bytes = 1048576
+# Optional explicit override for both Ruff and the AST fallback:
+# max_complexity = 20
 # Optional replacement for default structure-specific exclusions.
 # Preserve these defaults when adding project exclusions:
 structure_exclude_patterns = ["vendor/**", "generated/**", "_generated/**", "*_pb2.py", "*_pb2_grpc.py", "tests/fixtures/**"]
 ```
+
+Without Ruff, a stdlib fallback computes statement-level McCabe complexity
+(not boolean-expression or comprehension complexity) during the existing bounded
+read/parse pass. It uses `max_complexity` when specified, otherwise the source
+project's `[tool.ruff.lint.mccabe] max-complexity`, otherwise 10. Nested/async
+functions and methods are checked independently; their decisions also contribute
+to enclosing functions, as in Ruff. The fallback observes structure exclusions
+and generated-source headers, but does not interpret Ruff-specific per-file
+ignores, separate `ruff.toml` files or `extend` chains: use
+`structure_exclude_patterns` for those exclusions when running without Ruff.
 
 Size means physical lines (including comments/blanks); function size is its AST
 source span, including nested definitions. Nested functions, methods and async
@@ -178,6 +205,8 @@ For a fast edit-time profile, override the existing hook's module configuration:
 ```yaml
 config:
   checks: [lint, complexity, structure]
+  show_clean: false
+  missing_tool_policy: skip  # default: error (retained by python-quality)
   check_options:
     max_file_lines: 500
     max_function_lines: 100
@@ -185,10 +214,13 @@ config:
   auto_inject: true
 ```
 
-The supplied behavior still retains format/type checks; their project-wide cost is
-not part of this fast profile. Run deeper type checks explicitly when appropriate.
+`python-quality` still retains format/type checks and explicit missing-tool errors;
+their project-wide cost is not part of `python-edit-feedback`. The hook accepts
+`missing_tool_policy: error | skip`; `skip` removes only `TOOL-NOT-FOUND`, never
+real lint errors or structural warnings. Run deeper type checks explicitly.
 The hook handles single-file `write_file`, `edit_file`, `Write`, `Edit` and `MultiEdit`
-events with a `file_path` or `path`; shell writes and patch batches are not inferred.
+events with a `file_path` or `path`, and committed `apply_patch` write receipts
+when supplied by the host. Shell writes and unconfirmed patch paths are not inferred.
 It resolves paths against the session working directory, ignores explicitly failed
 writes, reports at most ten issues to the model and suppresses identical repeated
 diagnostics. A changed diagnostic or score is reported even when counts are unchanged.
@@ -197,8 +229,8 @@ Project settings load first, then module `check_options`; an explicit `checks` l
 (or the tool's `default_checks`) selects the enabled checks. Override that list to
 disable checks supplied by a behavior. The `python_check` tool accepts `complexity`
 and `structure` in its `checks` list and shares the same library implementation.
-Deploy matching library and module revisions: the modules use the host-provided
-Python-dev library. Merely updating this repository does not add it to bundles that
+The modules declare their matching tagged Python-dev library dependency.
+Merely updating this repository does not add it to bundles that
 do not include Python quality tooling.
 
 ## Architecture

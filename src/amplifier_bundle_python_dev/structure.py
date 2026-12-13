@@ -1,4 +1,4 @@
-"""Bounded source-size warnings. Ruff remains the cyclomatic-complexity owner."""
+"""Bounded source-size warnings and a stdlib McCabe fallback when Ruff is absent."""
 
 import ast
 import fnmatch
@@ -8,6 +8,7 @@ import re
 import tokenize
 from pathlib import Path
 
+from .config import complexity_limit
 from .models import CheckConfig
 from .models import CheckResult
 from .models import Issue
@@ -55,9 +56,48 @@ def _generated_header(content: str) -> bool:
     return False
 
 
-def check_source(content: str, filename: str, config: CheckConfig) -> CheckResult:
+def _irrefutable(pattern: ast.pattern) -> bool:
+    if isinstance(pattern, ast.MatchAs):
+        return pattern.pattern is None or _irrefutable(pattern.pattern)
+    return isinstance(pattern, ast.MatchOr) and any(_irrefutable(part) for part in pattern.patterns)
+
+
+def _complexity(body: list[ast.stmt]) -> int:
+    """Count statement-level decisions, like Ruff C901 (not boolean expressions)."""
+    score = 0
+    pending = list(body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.If | ast.For | ast.AsyncFor | ast.While):
+            score += 1
+            pending.extend(node.body)
+            pending.extend(node.orelse)
+        elif isinstance(node, ast.Try | ast.TryStar):
+            score += bool(node.orelse) + len(node.handlers)
+            pending.extend(node.body)
+            pending.extend(node.orelse)
+            pending.extend(node.finalbody)
+            for handler in node.handlers:
+                pending.extend(handler.body)
+        elif isinstance(node, ast.Match):
+            score += len(node.cases)
+            for case in node.cases:
+                pending.extend(case.body)
+            # An unguarded capture/wildcard is exhaustive, not another decision.
+            if node.cases and node.cases[-1].guard is None and _irrefutable(node.cases[-1].pattern):
+                score -= 1
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            score += 1
+            pending.extend(node.body)
+        elif isinstance(node, ast.ClassDef | ast.With | ast.AsyncWith):
+            pending.extend(node.body)
+    return score
+
+
+def check_source(content: str, filename: str, config: CheckConfig, *, complexity: bool = False) -> CheckResult:
     """Count physical lines and independent AST function spans, never execute code."""
-    result = CheckResult(files_checked=1, checks_run=["structure"])
+    checks = (["structure"] if config.enable_structure_check else []) + (["ast-complexity"] if complexity else [])
+    result = CheckResult(files_checked=1, checks_run=checks)
     if excluded(Path(filename), config.exclude_patterns + config.structure_exclude_patterns):
         result.files_checked = 0
         result.issues.append(
@@ -77,7 +117,7 @@ def check_source(content: str, filename: str, config: CheckConfig) -> CheckResul
             notice(filename, "STRUCTURE-EXCLUDED", "Structure analysis excluded: generated-source header.")
         )
         return result
-    if len(lines) > config.max_file_lines:
+    if config.enable_structure_check and len(lines) > config.max_file_lines:
         result.issues.append(
             notice(
                 filename,
@@ -97,10 +137,11 @@ def check_source(content: str, filename: str, config: CheckConfig) -> CheckResul
             )
         )
         return result
+    limit = complexity_limit(filename, config) if complexity else 10
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             span = (node.end_lineno or node.lineno) - node.lineno + 1
-            if span > config.max_function_lines:
+            if config.enable_structure_check and span > config.max_function_lines:
                 result.issues.append(
                     notice(
                         filename,
@@ -110,12 +151,23 @@ def check_source(content: str, filename: str, config: CheckConfig) -> CheckResul
                         end_line=node.end_lineno,
                     )
                 )
+            if complexity and (score := 1 + _complexity(node.body)) > limit:
+                result.issues.append(
+                    notice(
+                        filename,
+                        "C901",
+                        f"{node.name!r} is too complex ({score} > {limit})",
+                        line=node.lineno,
+                        end_line=node.end_lineno,
+                    )
+                )
     return result
 
 
-def check_paths(paths: list[str], config: CheckConfig) -> CheckResult:
+def check_paths(paths: list[str], config: CheckConfig, *, complexity: bool = False) -> CheckResult:
     """Walk only explicitly requested directories, pruning excluded directories."""
-    result = CheckResult(checks_run=["structure"])
+    checks = (["structure"] if config.enable_structure_check else []) + (["ast-complexity"] if complexity else [])
+    result = CheckResult(checks_run=checks)
     patterns = config.exclude_patterns + config.structure_exclude_patterns
     seen: set[Path] = set()
 
@@ -138,7 +190,7 @@ def check_paths(paths: list[str], config: CheckConfig) -> CheckResult:
                 )
                 return
             encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
-            checked = check_source(raw.decode(encoding), str(path), config)
+            checked = check_source(raw.decode(encoding), str(path), config, complexity=complexity)
         except (OSError, UnicodeError, SyntaxError) as error:
             result.issues.append(
                 notice(str(path), "STRUCTURE-SKIPPED", f"Structure analysis unavailable: {type(error).__name__}.")

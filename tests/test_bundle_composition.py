@@ -1,5 +1,6 @@
 """Validate python-dev bundle composition after lsp-python absorption."""
 
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -325,3 +326,38 @@ def test_python_dev_agent_has_prerequisites_self_check():
     # Must provide install guidance
     assert "uv add ruff pyright" in content, "Must provide install command"
     assert "python -m ruff --version" in content, "Must provide verification command"
+
+
+def test_edit_feedback_is_standalone_lightweight_and_relative_to_checkout():
+    behavior_path = ROOT / "behaviors/python-edit-feedback.yaml"
+    behavior = yaml.safe_load(behavior_path.read_text())
+    assert behavior["bundle"]["version"] == "0.3.2"
+    assert set(behavior) == {"bundle", "hooks"}
+    hook = behavior["hooks"][0]
+    assert hook["source"] == "../modules/hooks-python-check"
+    assert (behavior_path.parent / hook["source"] / "pyproject.toml").is_file()
+    assert hook["config"] == {
+        "checks": ["lint", "complexity", "structure"],
+        "show_clean": False,
+        "missing_tool_policy": "skip",
+    }
+
+
+def test_release_packages_are_self_contained_without_heavy_base_dependencies():
+    root = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert root["project"]["dependencies"] == []
+    assert root["project"]["version"] == "0.3.2"
+    assert root["project"]["optional-dependencies"]["lint"] == ["ruff>=0.8.0"]
+    assert root["project"]["optional-dependencies"]["types"] == ["pyright>=1.1.390"]
+    for name in ("hooks-python-check", "tool-python-check"):
+        module = tomllib.loads((ROOT / "modules" / name / "pyproject.toml").read_text())
+        assert module["project"]["version"] == "0.3.2"
+        assert module["project"]["dependencies"] == [
+            "amplifier-bundle-python-dev @ git+https://github.com/microsoft/amplifier-bundle-python-dev@v0.3.2"
+        ]
+        assert module["tool"]["hatch"]["metadata"]["allow-direct-references"]
+    for path in [ROOT / "bundle.yaml", *(ROOT / "behaviors").glob("*.yaml")]:
+        assert yaml.safe_load(path.read_text())["bundle"]["version"] == "0.3.2"
+    quality = yaml.safe_load((ROOT / "behaviors/python-quality.yaml").read_text())
+    assert all("@v0.3.2#" in module["source"] for module in quality["tools"] + quality["hooks"])
+    assert quality["hooks"][0]["config"].get("missing_tool_policy", "error") == "error"

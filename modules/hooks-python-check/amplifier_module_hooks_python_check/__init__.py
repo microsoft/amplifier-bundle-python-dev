@@ -75,6 +75,7 @@ class PythonCheckHooks:
                 - checks: list[str] (default: all) - which checks to run
                 - verbosity: str (default: "normal") - "minimal", "normal", "detailed"
                 - show_clean: bool (default: True) - show clean pass indicator
+                - missing_tool_policy: "error" (default) or "skip" unavailable tools
             working_dir: Working directory for path resolution (falls back to cwd)
         """
         config = config or {}
@@ -86,6 +87,9 @@ class PythonCheckHooks:
         self.checks = config.get("checks", list(CHECK_FLAGS))
         self.verbosity: Literal["minimal", "normal", "detailed"] = config.get("verbosity", "normal")
         self.show_clean = config.get("show_clean", True)
+        self.missing_tool_policy = config.get("missing_tool_policy", "error")
+        if self.missing_tool_policy not in ("error", "skip"):
+            raise ValueError("missing_tool_policy must be 'error' or 'skip'")
 
         # Keep project policy and module options; only an explicit selection overrides it.
         overrides = dict(config.get("check_options", {}))
@@ -375,6 +379,8 @@ class PythonCheckHooks:
 
     def _check_paths(self, paths: list[str]) -> HookResult:
         result = check_files(paths, config=self.check_config)
+        if self.missing_tool_policy == "skip":
+            result.issues = [issue for issue in result.issues if issue.code != "TOOL-NOT-FOUND"]
 
         # Filter by report level
         excluded = any(i.code == "STRUCTURE-EXCLUDED" for i in result.issues)
@@ -515,7 +521,7 @@ async def mount(coordinator: Any, config: dict[str, Any] | None = None) -> dict[
 
     return {
         "name": "hooks-python-check",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "provides": ["python_check_hook"],
         "config": {
             "enabled": hooks.enabled,
@@ -525,5 +531,6 @@ async def mount(coordinator: Any, config: dict[str, Any] | None = None) -> dict[
             "checks": hooks.checks,
             "verbosity": hooks.verbosity,
             "show_clean": hooks.show_clean,
+            "missing_tool_policy": hooks.missing_tool_policy,
         },
     }

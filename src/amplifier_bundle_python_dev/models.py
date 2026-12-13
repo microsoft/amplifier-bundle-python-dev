@@ -62,6 +62,8 @@ class CheckConfig:
     enable_structure_check: bool = True
     # None follows lint selection, preserving existing format/type-only callers.
     enable_complexity_check: bool | None = None
+    # None follows the analyzed file's native Ruff pyproject threshold (default 10).
+    max_complexity: int | None = None
     max_file_lines: int = 500
     max_function_lines: int = 100
     structure_max_bytes: int = 1024 * 1024
@@ -108,6 +110,12 @@ class CheckConfig:
     def __post_init__(self) -> None:
         if self.enable_complexity_check is None:
             self.enable_complexity_check = self.enable_ruff_lint
+        if self.max_complexity is not None and (
+            isinstance(self.max_complexity, bool)
+            or not isinstance(self.max_complexity, int)
+            or self.max_complexity < 0
+        ):
+            raise ValueError("max_complexity must be a non-negative integer or None")
         for name in ("max_file_lines", "max_function_lines", "structure_max_bytes"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -123,6 +131,7 @@ class CheckConfig:
             enable_stub_check=data.get("enable_stub_check", True),
             enable_structure_check=data.get("enable_structure_check", True),
             enable_complexity_check=data.get("enable_complexity_check"),
+            max_complexity=data.get("max_complexity"),
             max_file_lines=data.get("max_file_lines", 500),
             max_function_lines=data.get("max_function_lines", 100),
             structure_max_bytes=data.get("structure_max_bytes", 1024 * 1024),

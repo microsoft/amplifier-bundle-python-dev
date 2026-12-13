@@ -1,6 +1,6 @@
 bundle:
   name: python-edit-feedback
-  version: 0.1.0
+  version: 0.3.2
   description: Fast advisory feedback for edited Python files
 
 hooks:
@@ -9,3 +9,4 @@ hooks:
     config:
       checks: [lint, complexity, structure]
       show_clean: false
+      missing_tool_policy: skip

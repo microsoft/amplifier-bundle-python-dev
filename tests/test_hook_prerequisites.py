@@ -184,3 +184,30 @@ async def test_normal_errors_not_affected(mock_check_files, mock_exists):
     assert result.user_message is None or "Python dev tools not installed" not in result.user_message, (
         f"Normal F401 error should not produce TOOL-NOT-FOUND message; got: {result.user_message!r}"
     )
+
+
+@pytest.mark.asyncio
+@patch("amplifier_module_hooks_python_check.Path.exists", return_value=True)
+@patch("amplifier_module_hooks_python_check.check_files")
+async def test_skip_filters_only_missing_tools(mock_check_files, mock_exists):
+    result = _tool_not_found_result()
+    result.issues.extend(
+        [
+            Issue("test.py", 1, 1, "C901", "complexity 13 > 10", Severity.WARNING, "structure"),
+            Issue("test.py", 1, 1, "F821", "undefined name", Severity.ERROR, "ruff-lint"),
+        ]
+    )
+    mock_check_files.return_value = result
+    hooks = PythonCheckHooks({"missing_tool_policy": "skip", "show_clean": False})
+    feedback = await hooks.handle_tool_post("tool:post", _write_event())
+    assert feedback.action == "inject_context"
+    assert feedback.user_message_level == "error"
+    assert "C901" in feedback.context_injection and "F821" in feedback.context_injection
+    assert "TOOL-NOT-FOUND" not in feedback.context_injection
+    assert "not installed" not in feedback.user_message
+
+
+def test_missing_tool_policy_is_explicit_and_validated():
+    assert PythonCheckHooks().missing_tool_policy == "error"
+    with pytest.raises(ValueError, match="missing_tool_policy"):
+        PythonCheckHooks({"missing_tool_policy": "ignore"})
